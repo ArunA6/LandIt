@@ -25,6 +25,22 @@ day one, without committing to a native app before it's needed.
 | Hosting | Vercel (app) + Supabase Cloud (DB/auth/storage) | Both have free tiers sufficient at this scale; zero server ops |
 | Mobile path | PWA now (installable, responsive); native (Expo/React Native) later calls the same `lib/services` functions through thin route handlers, if ever needed | Doesn't preclude native, doesn't build for it prematurely |
 
+**Authorization model:** Prisma connects directly to Postgres, bypassing
+Supabase's row-level-security-enforced API — so there is no database-level
+backstop on who can see what. Every `lib/services/*` function is responsible
+for scoping its own queries to the caller's portfolio membership; this is a
+hard rule from Phase 1 onward, not just a nice-to-have, and gets explicitly
+audited in Phase 7. Supabase Storage (file attachments) is accessed through
+Supabase's own client, so *that* piece does need real bucket access policies
+written (Phase 4) — the two data stores are secured differently.
+
+**Local dev workflow note:** this machine can't sustain a live connection to
+Supabase Postgres from the CLI (TCP connects, but the Postgres protocol
+handshake hangs indefinitely — confirmed persistent, not a one-off). Schema
+changes are generated as SQL locally (no live connection needed) and applied
+by hand via the Supabase SQL Editor, which is confirmed reliable. The deployed
+app on Vercel connects normally over its own network.
+
 **Explicitly rejected / deferred:**
 - tRPC or a full API-first layer for v1 — premature given no mobile client exists yet.
 - Full multi-tenant access control (per-property permissions) — not required; portfolio-level membership is enough.
@@ -38,10 +54,14 @@ require app verification for public use. Since this app only serves a handful of
 named collaborators, both platforms allow this without going through review:
 
 - **Google:** keep the OAuth consent screen in "Testing" mode and add each
-  collaborator's Google account as a test user. No verification needed, no expiry
-  concern at this scale.
+  collaborator's Google account as a test user. No verification needed — **but**
+  Google expires refresh tokens after 7 days for apps in Testing status,
+  regardless of user count. Decision: accept this for now — the app prompts
+  "reconnect your Gmail" periodically rather than pursuing verification
+  (privacy policy page + review turnaround) up front. Revisit if it's too
+  annoying in practice.
 - **Microsoft:** register a single-tenant Azure AD app scoped to the specific
-  accounts in use.
+  accounts in use. No equivalent short-lived-token issue.
 
 This only becomes a real obstacle if the app is ever opened to the public —
 worth knowing now, irrelevant to build today.
@@ -55,8 +75,10 @@ portfolios (id, name)
 portfolio_members (portfolio_id, user_id, role: owner | collaborator)
 
 properties (id, portfolio_id, address, sqft, lot_size, purchase_price, purchase_date, notes)
-recurring_costs (id, property_id, label, amount, frequency: monthly | annual | one_time,
+recurring_costs (id, property_id, label, amount, frequency: monthly | annual,
                   category: mortgage | tax | insurance | hoa | maintenance | other)
+  -- genuinely recurring costs only; one-off costs belong in maintenance_items,
+     not here (avoids two places to record the same kind of expense)
 
 units (id, property_id, label, sqft NULLABLE)
 
@@ -83,7 +105,8 @@ communication_messages (id, thread_id, provider_message_id, direction: inbound |
 `leases` keeps a unique constraint on `unit_id` where `end_date IS NULL`, i.e.
 "at most one active lease per unit" — enforces "current only" today while
 staying a normal table, so lease history is just "stop deleting old rows" later,
-not a migration.
+not a migration. Prisma's schema language can't express a *partial* unique index,
+so this one gets added by hand to the generated migration SQL.
 
 Cash flow is **computed, not stored**:
 `cash_flow(property, period) = Σ(rent of active leases in its units) − Σ(recurring costs normalized to period)`,
@@ -112,9 +135,14 @@ nothing is discovered broken only at the very end.
 deploy the empty skeleton to Vercel to prove the full pipeline works on day one.
 
 **Phase 1 — Auth + Portfolio + Property**
-Supabase Auth login, `profiles` sync, `portfolio_members` roles. CRUD for
-Portfolio and Property (address, sqft, lot size). Portfolio dashboard listing
-properties. *Usable output: log in, see and manage your properties.*
+Supabase Auth login, `profiles` sync, `portfolio_members` roles. A new user
+auto-gets a portfolio on first login (becomes its owner) — no separate
+"create portfolio" onboarding step. Adding a collaborator means entering their
+email into the portfolio's members list; they must have already signed up
+first (no invite-before-signup flow) — acceptable for a small known group,
+worth remembering if that changes. CRUD for Portfolio and Property (address,
+sqft, lot size). Portfolio dashboard listing properties. *Usable output: log
+in, see and manage your properties.*
 
 **Phase 2 — Units + current Lease**
 CRUD for Units under a property; CRUD for the current Lease per unit (leaser
@@ -130,7 +158,9 @@ picture landlords actually check daily.*
 
 **Phase 4 — Maintenance / renovations / damages**
 MaintenanceItem CRUD (property- or unit-scoped) with status workflow and cost.
-Photo attachments via Supabase Storage.
+Photo attachments via Supabase Storage, including writing the bucket access
+policies (private by default — policies scope access to the owning
+portfolio's members, not automatic).
 
 **Phase 5 — Email integration**
 Separate "Connect Gmail" / "Connect Outlook" OAuth flow (test-user mode per
